@@ -1,0 +1,9 @@
+pub mod admin_console_repo;
+pub mod auth_repo;
+pub mod domain_repo;
+pub mod mail_repo;
+pub mod org_repo;
+pub mod plan_repo;
+pub mod profile_repo;
+pub mod provisioning_repo;
+pub mod super_admin_repo;
