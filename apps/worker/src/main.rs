@@ -96,7 +96,7 @@ async fn main() {
         .acquire_timeout(Duration::from_secs(10))
         .idle_timeout(Duration::from_secs(60))
         .max_lifetime(Duration::from_secs(300))
-        .test_before_acquire(true)
+        .test_before_acquire(false)
         .after_connect(move |conn, _meta| {
             Box::pin(async move {
                 if has_simca_schema {

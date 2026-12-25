@@ -28,7 +28,7 @@ if (freePort !== startPort) {
   console.log(`Port ${startPort} is in use; automatically using port ${freePort}.`);
 }
 
-const child = spawn("npx", ["next", "dev", "-p", String(freePort)], {
+const child = spawn("npx", ["next", "dev", "--turbopack", "-p", String(freePort)], {
   stdio: "inherit",
   shell: process.platform === "win32",
 });

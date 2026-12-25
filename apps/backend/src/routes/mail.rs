@@ -21,6 +21,7 @@ pub struct ListMessagesQuery {
     pub mailbox_id: Uuid,
     pub folder: Option<String>,
     pub search: Option<String>,
+    pub filter: Option<String>,
     pub page: Option<i64>,
     pub limit: Option<i64>,
 }
@@ -44,7 +45,32 @@ pub struct UpdateMessagePayload {
     pub is_read: Option<bool>,
     pub is_starred: Option<bool>,
     pub is_important: Option<bool>,
+    pub is_pinned: Option<bool>,
     pub move_to_folder: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BulkUpdateMessagesPayload {
+    pub mailbox_id: Uuid,
+    pub message_ids: Vec<Uuid>,
+    pub is_read: Option<bool>,
+    pub is_starred: Option<bool>,
+    pub is_important: Option<bool>,
+    pub is_pinned: Option<bool>,
+    pub move_to_folder: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateFolderPayload {
+    pub mailbox_id: Uuid,
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateTagPayload {
+    pub mailbox_id: Uuid,
+    pub name: String,
+    pub color: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -104,15 +130,118 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, AppError> {
     Ok(out)
 }
 
+async fn verify_user_mailbox_cached(
+    state: &AppState,
+    org_id: Uuid,
+    user_id: Uuid,
+    mailbox_id: Uuid,
+) -> Result<(Uuid, String, String), ApiError> {
+    let key = format!("simca:v1:mbx:authz:{org_id}:{user_id}:{mailbox_id}");
+    let mut conn = state.redis.clone();
+    if let Ok(Some(cached)) = redis::cmd("GET")
+        .arg(&key)
+        .query_async::<Option<String>>(&mut conn)
+        .await
+    {
+        if let Ok(val) = serde_json::from_str::<(Uuid, String, String)>(&cached) {
+            return Ok(val);
+        }
+    }
+
+    let val = mail_repo::verify_user_mailbox(&state.db, org_id, user_id, mailbox_id).await?;
+    if let Ok(serialized) = serde_json::to_string(&val) {
+        let _: Result<(), _> = redis::cmd("SET")
+            .arg(&key)
+            .arg(serialized)
+            .arg("EX")
+            .arg(30)
+            .query_async(&mut conn)
+            .await;
+    }
+    Ok(val)
+}
+
+async fn invalidate_folders_cache(state: &AppState, org_id: Uuid, mailbox_id: Uuid) {
+    let key = format!("simca:v1:mail:folders:{org_id}:{mailbox_id}");
+    let mut conn = state.redis.clone();
+    let _: Result<(), _> = redis::cmd("DEL").arg(&key).query_async(&mut conn).await;
+}
+
 pub async fn list_folders(
     State(state): State<AppState>,
     session: AuthenticatedSession,
     Query(q): Query<MailboxQuery>,
 ) -> Result<Json<Vec<mail_repo::MailFolderRow>>, ApiError> {
     let org_id = session.active_organization_id.ok_or(AppError::Forbidden)?;
-    mail_repo::verify_user_mailbox(&state.db, org_id, session.user.user_id, q.mailbox_id).await?;
+    verify_user_mailbox_cached(&state, org_id, session.user.user_id, q.mailbox_id).await?;
+
+    let cache_key = format!("simca:v1:mail:folders:{org_id}:{}", q.mailbox_id);
+    let mut conn = state.redis.clone();
+    if let Ok(Some(cached)) = redis::cmd("GET")
+        .arg(&cache_key)
+        .query_async::<Option<String>>(&mut conn)
+        .await
+    {
+        if let Ok(folders) = serde_json::from_str::<Vec<mail_repo::MailFolderRow>>(&cached) {
+            return Ok(Json(folders));
+        }
+    }
+
     let folders = mail_repo::ensure_system_folders(&state.db, org_id, q.mailbox_id).await?;
+    if let Ok(serialized) = serde_json::to_string(&folders) {
+        let _: Result<(), _> = redis::cmd("SET")
+            .arg(&cache_key)
+            .arg(serialized)
+            .arg("EX")
+            .arg(30)
+            .query_async(&mut conn)
+            .await;
+    }
     Ok(Json(folders))
+}
+
+pub async fn create_folder(
+    State(state): State<AppState>,
+    session: AuthenticatedSession,
+    Json(payload): Json<CreateFolderPayload>,
+) -> Result<(StatusCode, Json<mail_repo::MailFolderRow>), ApiError> {
+    let org_id = session.active_organization_id.ok_or(AppError::Forbidden)?;
+    mail_repo::verify_user_mailbox(&state.db, org_id, session.user.user_id, payload.mailbox_id)
+        .await?;
+    let row =
+        mail_repo::create_custom_folder(&state.db, org_id, payload.mailbox_id, &payload.name)
+            .await?;
+    invalidate_folders_cache(&state, org_id, payload.mailbox_id).await;
+    Ok((StatusCode::CREATED, Json(row)))
+}
+
+pub async fn list_tags(
+    State(state): State<AppState>,
+    session: AuthenticatedSession,
+    Query(q): Query<MailboxQuery>,
+) -> Result<Json<Vec<mail_repo::MailTagRow>>, ApiError> {
+    let org_id = session.active_organization_id.ok_or(AppError::Forbidden)?;
+    verify_user_mailbox_cached(&state, org_id, session.user.user_id, q.mailbox_id).await?;
+    let tags = mail_repo::list_tags(&state.db, org_id, q.mailbox_id).await?;
+    Ok(Json(tags))
+}
+
+pub async fn create_tag(
+    State(state): State<AppState>,
+    session: AuthenticatedSession,
+    Json(payload): Json<CreateTagPayload>,
+) -> Result<(StatusCode, Json<mail_repo::MailTagRow>), ApiError> {
+    let org_id = session.active_organization_id.ok_or(AppError::Forbidden)?;
+    verify_user_mailbox_cached(&state, org_id, session.user.user_id, payload.mailbox_id).await?;
+    let row = mail_repo::create_tag(
+        &state.db,
+        org_id,
+        payload.mailbox_id,
+        &payload.name,
+        payload.color.as_deref(),
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(row)))
 }
 
 pub async fn list_messages(
@@ -121,7 +250,7 @@ pub async fn list_messages(
     Query(q): Query<ListMessagesQuery>,
 ) -> Result<Json<mail_repo::PaginatedMessages>, ApiError> {
     let org_id = session.active_organization_id.ok_or(AppError::Forbidden)?;
-    mail_repo::verify_user_mailbox(&state.db, org_id, session.user.user_id, q.mailbox_id).await?;
+    verify_user_mailbox_cached(&state, org_id, session.user.user_id, q.mailbox_id).await?;
     let folder = q.folder.as_deref().unwrap_or("inbox");
     let page = q.page.unwrap_or(1);
     let limit = q.limit.unwrap_or(25);
@@ -131,6 +260,7 @@ pub async fn list_messages(
         q.mailbox_id,
         folder,
         q.search.as_deref(),
+        q.filter.as_deref(),
         page,
         limit,
     )
@@ -145,7 +275,7 @@ pub async fn get_message(
     Query(q): Query<MailboxQuery>,
 ) -> Result<Json<mail_repo::EmailMessageDetail>, ApiError> {
     let org_id = session.active_organization_id.ok_or(AppError::Forbidden)?;
-    mail_repo::verify_user_mailbox(&state.db, org_id, session.user.user_id, q.mailbox_id).await?;
+    verify_user_mailbox_cached(&state, org_id, session.user.user_id, q.mailbox_id).await?;
     let detail = mail_repo::get_message(&state.db, org_id, q.mailbox_id, message_id).await?;
     Ok(Json(detail))
 }
@@ -223,8 +353,7 @@ pub async fn update_message(
     Json(payload): Json<UpdateMessagePayload>,
 ) -> Result<Json<mail_repo::EmailMessageRow>, ApiError> {
     let org_id = session.active_organization_id.ok_or(AppError::Forbidden)?;
-    mail_repo::verify_user_mailbox(&state.db, org_id, session.user.user_id, payload.mailbox_id)
-        .await?;
+    verify_user_mailbox_cached(&state, org_id, session.user.user_id, payload.mailbox_id).await?;
     let row = mail_repo::update_message_flags(
         &state.db,
         org_id,
@@ -233,10 +362,35 @@ pub async fn update_message(
         payload.is_read,
         payload.is_starred,
         payload.is_important,
+        payload.is_pinned,
         payload.move_to_folder.as_deref(),
     )
     .await?;
+    invalidate_folders_cache(&state, org_id, payload.mailbox_id).await;
     Ok(Json(row))
+}
+
+pub async fn bulk_update_messages(
+    State(state): State<AppState>,
+    session: AuthenticatedSession,
+    Json(payload): Json<BulkUpdateMessagesPayload>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let org_id = session.active_organization_id.ok_or(AppError::Forbidden)?;
+    verify_user_mailbox_cached(&state, org_id, session.user.user_id, payload.mailbox_id).await?;
+    let updated = mail_repo::bulk_update_messages(
+        &state.db,
+        org_id,
+        payload.mailbox_id,
+        &payload.message_ids,
+        payload.is_read,
+        payload.is_starred,
+        payload.is_important,
+        payload.is_pinned,
+        payload.move_to_folder.as_deref(),
+    )
+    .await?;
+    invalidate_folders_cache(&state, org_id, payload.mailbox_id).await;
+    Ok(Json(serde_json::json!({ "updated": updated })))
 }
 
 pub async fn upload_attachment(

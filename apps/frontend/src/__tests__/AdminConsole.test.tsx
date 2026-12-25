@@ -327,7 +327,7 @@ describe("Redesigned AdminConsole (activated organization)", () => {
 
     fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
     fireEvent.click(screen.getByRole("button", { name: "Add" }));
-    expect(screen.getByText("Add user")).toBeInTheDocument();
+    expect(screen.getByText("Add User")).toBeInTheDocument();
     expect(screen.getByText("Auto-generate")).toBeInTheDocument();
     expect(screen.getByText("Force user to change password on first log in")).toBeInTheDocument();
     expect(screen.queryByText("Assign Role Profile")).not.toBeInTheDocument();

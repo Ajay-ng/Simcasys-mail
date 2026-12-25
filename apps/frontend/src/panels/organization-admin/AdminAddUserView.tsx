@@ -147,7 +147,7 @@ export function AdminAddUserView({
           <ArrowLeft className="h-4 w-4" />
         </button>
         <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-          Add user
+          Add User
         </h2>
       </div>
 
@@ -161,7 +161,7 @@ export function AdminAddUserView({
           <div className="flex-1 space-y-4">
             <div className="grid gap-3 sm:grid-cols-2">
               <div>
-                <label className="block text-[11px] font-medium text-slate-500">
+                <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
                   First Name <span className="text-red-500">*</span>
                 </label>
                 <input
@@ -179,7 +179,7 @@ export function AdminAddUserView({
                 />
               </div>
               <div>
-                <label className="block text-[11px] font-medium text-slate-500">
+                <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
                   Last Name
                 </label>
                 <input
@@ -192,7 +192,7 @@ export function AdminAddUserView({
             </div>
 
             <div>
-              <label className="block text-[11px] font-medium text-slate-500">
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
                 Username <span className="text-red-500">*</span>
               </label>
               <div className="mt-1 flex overflow-hidden rounded-md border border-slate-300 bg-white focus-within:border-blue-600 dark:border-slate-700 dark:bg-slate-950">
@@ -228,8 +228,8 @@ export function AdminAddUserView({
 
             <div>
               <div className="flex items-center justify-between">
-                <label className="block text-[11px] font-medium text-slate-500">
-                  New password <span className="text-red-500">*</span>
+                <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                  New Password <span className="text-red-500">*</span>
                 </label>
                 <button
                   type="button"

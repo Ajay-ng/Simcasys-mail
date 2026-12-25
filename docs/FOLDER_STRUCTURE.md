@@ -19,10 +19,15 @@ simca-mail/
 │   │       ├── types/     # Shared TypeScript types
 │   │       ├── utils/     # Pure helpers
 │   │       └── config/    # App configuration
-│   ├── super-admin/       # Separate Private Super Admin App (:3001) — Next.js App Router, HeroUI v3, Tailwind v4
+│   ├── super-admin/       # Separate Private Super Admin App (:3001) — Next.js App Router, shadcn/ui, Tailwind v4
 │   │   └── src/
 │   │       ├── app/       # / (SuperAdminPanel), /login (private Super Admin login)
 │   │       └── panels/super-admin/ # SuperAdminPanel.tsx, SuperAdminRoleManager.tsx, SuperAdminPlanManager.tsx
+│   ├── mail/              # Dedicated Independent Mail App (:3002) — Next.js App Router, shadcn/ui, Tailwind v4
+│   │   └── src/
+│   │       ├── app/       # / (MailShell), /login (shared auth login)
+│   │       ├── features/mail/ # FolderSidebar, MessageList, MessageViewer, lazy ComposeModal, MailShell
+│   │       └── lib/       # api/client.ts (AbortController + refresh coalescing), sanitize-email-html.ts
 │   ├── backend/           # Rust, Axum, Tokio HTTP API server (:8081)
 │   └── worker/            # Rust Tokio background job worker
 ├── crates/

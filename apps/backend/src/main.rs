@@ -71,7 +71,7 @@ async fn main() {
         .acquire_timeout(Duration::from_secs(15))
         .idle_timeout(Duration::from_secs(120))
         .max_lifetime(Duration::from_secs(300))
-        .test_before_acquire(true)
+        .test_before_acquire(false)
         .after_connect(move |conn, _meta| {
             Box::pin(async move {
                 if has_simca_schema {
@@ -398,8 +398,19 @@ async fn main() {
             "/organization-admin/mail-operations",
             get(routes::org::get_mail_operations),
         )
-        .route("/mail/folders", get(routes::mail::list_folders))
+        .route(
+            "/mail/folders",
+            get(routes::mail::list_folders).post(routes::mail::create_folder),
+        )
+        .route(
+            "/mail/tags",
+            get(routes::mail::list_tags).post(routes::mail::create_tag),
+        )
         .route("/mail/messages", get(routes::mail::list_messages))
+        .route(
+            "/mail/messages/bulk",
+            post(routes::mail::bulk_update_messages),
+        )
         .route(
             "/mail/messages/{message_id}",
             get(routes::mail::get_message).patch(routes::mail::update_message),

@@ -1,5 +1,5 @@
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use simca_domain::AppError;
 use sqlx::{FromRow, PgPool};
@@ -23,7 +23,7 @@ const ALLOWED_MIME_PREFIXES: [&str; 6] = [
     "application/vnd.",
 ];
 
-#[derive(Debug, Serialize, FromRow)]
+#[derive(Debug, Serialize, Deserialize, FromRow)]
 pub struct MailFolderRow {
     pub id: Uuid,
     pub organization_id: Uuid,
@@ -31,6 +31,7 @@ pub struct MailFolderRow {
     pub name: String,
     pub slug: String,
     pub folder_type: String,
+    pub unread_count: i64,
 }
 
 #[derive(Debug, Serialize, FromRow)]
@@ -68,6 +69,7 @@ pub struct EmailMessageRow {
     pub is_read: bool,
     pub is_starred: bool,
     pub is_important: bool,
+    pub is_pinned: bool,
     pub delivery_status: String,
     pub smtp_code: Option<i32>,
     pub smtp_response: String,
@@ -157,46 +159,56 @@ pub async fn ensure_system_folders(
     organization_id: Uuid,
     mailbox_id: Uuid,
 ) -> MailResult<Vec<MailFolderRow>> {
-    const SYSTEM_FOLDERS: [(&str, &str); 7] = [
-        ("Inbox", "inbox"),
-        ("Sent", "sent"),
-        ("Drafts", "drafts"),
-        ("Outbox", "outbox"),
-        ("Spam", "spam"),
-        ("Trash", "trash"),
-        ("Archive", "archive"),
+    const SYSTEM_NAMES: [&str; 7] = [
+        "Inbox", "Sent", "Drafts", "Outbox", "Spam", "Trash", "Archive",
+    ];
+    const SYSTEM_SLUGS: [&str; 7] = [
+        "inbox", "sent", "drafts", "outbox", "spam", "trash", "archive",
     ];
 
-    for (name, slug) in SYSTEM_FOLDERS {
-        sqlx::query(
+    let fetch_folders = || {
+        sqlx::query_as::<_, MailFolderRow>(
             r#"
-            INSERT INTO mail_folders (organization_id, mailbox_id, name, slug, folder_type)
-            VALUES ($1, $2, $3, $4, 'system')
-            ON CONFLICT (mailbox_id, slug) DO NOTHING
+            SELECT f.id, f.organization_id, f.mailbox_id, f.name, f.slug, f.folder_type,
+                   COUNT(em.id) FILTER (WHERE em.is_read = FALSE AND em.deleted_at IS NULL) AS unread_count
+            FROM mail_folders f
+            LEFT JOIN email_messages em
+              ON em.folder_id = f.id AND em.mailbox_id = f.mailbox_id AND em.organization_id = f.organization_id
+            WHERE f.organization_id = $1 AND f.mailbox_id = $2
+            GROUP BY f.id
+            ORDER BY f.folder_type ASC, f.created_at ASC
             "#,
         )
         .bind(organization_id)
         .bind(mailbox_id)
-        .bind(name)
-        .bind(slug)
-        .execute(pool)
-        .await
-        .map_err(AppError::internal)?;
+        .fetch_all(pool)
+    };
+
+    let existing = fetch_folders().await.map_err(AppError::internal)?;
+    let system_count = existing.iter().filter(|f| f.folder_type == "system").count();
+    if system_count >= SYSTEM_SLUGS.len() {
+        return Ok(existing);
     }
 
-    sqlx::query_as::<_, MailFolderRow>(
+    let names: Vec<String> = SYSTEM_NAMES.iter().map(|s| (*s).to_string()).collect();
+    let slugs: Vec<String> = SYSTEM_SLUGS.iter().map(|s| (*s).to_string()).collect();
+    sqlx::query(
         r#"
-        SELECT id, organization_id, mailbox_id, name, slug, folder_type
-        FROM mail_folders
-        WHERE organization_id = $1 AND mailbox_id = $2
-        ORDER BY folder_type ASC, created_at ASC
+        INSERT INTO mail_folders (organization_id, mailbox_id, name, slug, folder_type)
+        SELECT $1, $2, n, s, 'system'
+        FROM UNNEST($3::text[], $4::text[]) AS t(n, s)
+        ON CONFLICT (mailbox_id, slug) DO NOTHING
         "#,
     )
     .bind(organization_id)
     .bind(mailbox_id)
-    .fetch_all(pool)
+    .bind(&names)
+    .bind(&slugs)
+    .execute(pool)
     .await
-    .map_err(AppError::internal)
+    .map_err(AppError::internal)?;
+
+    fetch_folders().await.map_err(AppError::internal)
 }
 
 async fn folder_id_by_slug(
@@ -205,6 +217,24 @@ async fn folder_id_by_slug(
     mailbox_id: Uuid,
     slug: &str,
 ) -> MailResult<Uuid> {
+    if let Some(id) = sqlx::query_scalar::<_, Uuid>(
+        r#"
+        SELECT id
+        FROM mail_folders
+        WHERE organization_id = $1 AND mailbox_id = $2 AND LOWER(slug) = LOWER($3)
+        LIMIT 1
+        "#,
+    )
+    .bind(organization_id)
+    .bind(mailbox_id)
+    .bind(slug)
+    .fetch_optional(pool)
+    .await
+    .map_err(AppError::internal)?
+    {
+        return Ok(id);
+    }
+
     let folders = ensure_system_folders(pool, organization_id, mailbox_id).await?;
     folders
         .into_iter()
@@ -213,12 +243,47 @@ async fn folder_id_by_slug(
         .ok_or_else(|| AppError::Validation(format!("Unknown mail folder: {slug}")))
 }
 
+#[derive(Debug, FromRow)]
+struct EmailMessageListRowWithTotal {
+    id: Uuid,
+    organization_id: Uuid,
+    mailbox_id: Uuid,
+    folder_id: Uuid,
+    message_id_header: String,
+    in_reply_to: Option<String>,
+    thread_id: Uuid,
+    direction: String,
+    sender_address: String,
+    sender_name: String,
+    to_recipients: serde_json::Value,
+    cc_recipients: serde_json::Value,
+    bcc_recipients: serde_json::Value,
+    subject: String,
+    body_html: String,
+    body_text: String,
+    is_read: bool,
+    is_starred: bool,
+    is_important: bool,
+    is_pinned: bool,
+    delivery_status: String,
+    smtp_code: Option<i32>,
+    smtp_response: String,
+    retry_count: i32,
+    next_retry_at: Option<DateTime<Utc>>,
+    sent_at: Option<DateTime<Utc>>,
+    received_at: Option<DateTime<Utc>>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    total_count: i64,
+}
+
 pub async fn list_messages(
     pool: &PgPool,
     organization_id: Uuid,
     mailbox_id: Uuid,
     folder_slug: &str,
     search: Option<&str>,
+    filter: Option<&str>,
     page: i64,
     limit: i64,
 ) -> MailResult<PaginatedMessages> {
@@ -230,52 +295,83 @@ pub async fn list_messages(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| format!("%{s}%"));
+    let clean_filter = filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
 
-    let total: i64 = sqlx::query_scalar(
-        r#"
-        SELECT COUNT(*)
-        FROM email_messages
-        WHERE organization_id = $1
-          AND mailbox_id = $2
-          AND folder_id = $3
-          AND deleted_at IS NULL
-          AND ($4::text IS NULL OR subject ILIKE $4 OR sender_address ILIKE $4 OR body_text ILIKE $4)
-        "#,
-    )
-    .bind(organization_id)
-    .bind(mailbox_id)
-    .bind(folder_id)
-    .bind(&search_pattern)
-    .fetch_one(pool)
-    .await
-    .map_err(AppError::internal)?;
-
-    let items = sqlx::query_as::<_, EmailMessageRow>(
+    let rows = sqlx::query_as::<_, EmailMessageListRowWithTotal>(
         r#"
         SELECT id, organization_id, mailbox_id, folder_id, message_id_header, in_reply_to, thread_id,
                direction, sender_address, sender_name, to_recipients, cc_recipients, bcc_recipients,
-               subject, body_html, body_text, is_read, is_starred, is_important,
+               subject, ''::text AS body_html, LEFT(body_text, 160) AS body_text,
+               is_read, is_starred, is_important, is_pinned,
                delivery_status, smtp_code, smtp_response, retry_count, next_retry_at,
-               sent_at, received_at, created_at, updated_at
+               sent_at, received_at, created_at, updated_at,
+               COUNT(*) OVER() AS total_count
         FROM email_messages
         WHERE organization_id = $1
           AND mailbox_id = $2
           AND folder_id = $3
           AND deleted_at IS NULL
           AND ($4::text IS NULL OR subject ILIKE $4 OR sender_address ILIKE $4 OR body_text ILIKE $4)
-        ORDER BY created_at DESC
-        LIMIT $5 OFFSET $6
+          AND (
+              $5::text IS NULL
+              OR ($5 = 'unread' AND is_read = FALSE)
+              OR ($5 = 'starred' AND is_starred = TRUE)
+              OR ($5 = 'important' AND is_important = TRUE)
+              OR ($5 = 'flagged' AND (is_starred = TRUE OR is_important = TRUE OR is_pinned = TRUE))
+          )
+        ORDER BY is_pinned DESC, created_at DESC
+        LIMIT $6 OFFSET $7
         "#,
     )
     .bind(organization_id)
     .bind(mailbox_id)
     .bind(folder_id)
     .bind(&search_pattern)
+    .bind(&clean_filter)
     .bind(safe_limit)
     .bind(offset)
     .fetch_all(pool)
     .await
     .map_err(AppError::internal)?;
+
+    let total = rows.first().map(|r| r.total_count).unwrap_or(0);
+    let items = rows
+        .into_iter()
+        .map(|r| EmailMessageRow {
+            id: r.id,
+            organization_id: r.organization_id,
+            mailbox_id: r.mailbox_id,
+            folder_id: r.folder_id,
+            message_id_header: r.message_id_header,
+            in_reply_to: r.in_reply_to,
+            thread_id: r.thread_id,
+            direction: r.direction,
+            sender_address: r.sender_address,
+            sender_name: r.sender_name,
+            to_recipients: r.to_recipients,
+            cc_recipients: r.cc_recipients,
+            bcc_recipients: r.bcc_recipients,
+            subject: r.subject,
+            body_html: r.body_html,
+            body_text: r.body_text,
+            is_read: r.is_read,
+            is_starred: r.is_starred,
+            is_important: r.is_important,
+            is_pinned: r.is_pinned,
+            delivery_status: r.delivery_status,
+            smtp_code: r.smtp_code,
+            smtp_response: r.smtp_response,
+            retry_count: r.retry_count,
+            next_retry_at: r.next_retry_at,
+            sent_at: r.sent_at,
+            received_at: r.received_at,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+        })
+        .collect();
 
     Ok(PaginatedMessages {
         items,
@@ -295,7 +391,7 @@ pub async fn get_message(
         r#"
         SELECT id, organization_id, mailbox_id, folder_id, message_id_header, in_reply_to, thread_id,
                direction, sender_address, sender_name, to_recipients, cc_recipients, bcc_recipients,
-               subject, body_html, body_text, is_read, is_starred, is_important,
+               subject, body_html, body_text, is_read, is_starred, is_important, is_pinned,
                delivery_status, smtp_code, smtp_response, retry_count, next_retry_at,
                sent_at, received_at, created_at, updated_at
         FROM email_messages
@@ -384,7 +480,7 @@ pub async fn save_draft(
         VALUES ($1, $2, $3, $4, $5, 'outbound', $6, $7, $8, $9, $10, $11, $12, $13, TRUE, 'draft')
         RETURNING id, organization_id, mailbox_id, folder_id, message_id_header, in_reply_to, thread_id,
                   direction, sender_address, sender_name, to_recipients, cc_recipients, bcc_recipients,
-                  subject, body_html, body_text, is_read, is_starred, is_important,
+                  subject, body_html, body_text, is_read, is_starred, is_important, is_pinned,
                   delivery_status, smtp_code, smtp_response, retry_count, next_retry_at,
                   sent_at, received_at, created_at, updated_at
         "#,
@@ -482,7 +578,7 @@ pub async fn queue_and_send_message(
         VALUES ($1, $2, $3, $4, $5, 'outbound', $6, $7, $8, $9, $10, $11, $12, $13, TRUE, 'queued')
         RETURNING id, organization_id, mailbox_id, folder_id, message_id_header, in_reply_to, thread_id,
                   direction, sender_address, sender_name, to_recipients, cc_recipients, bcc_recipients,
-                  subject, body_html, body_text, is_read, is_starred, is_important,
+                  subject, body_html, body_text, is_read, is_starred, is_important, is_pinned,
                   delivery_status, smtp_code, smtp_response, retry_count, next_retry_at,
                   sent_at, received_at, created_at, updated_at
         "#,
@@ -617,6 +713,9 @@ pub async fn deliver_queued_message(
     let cc: Vec<String> = serde_json::from_value(msg.cc_recipients.clone()).unwrap_or_default();
     let bcc: Vec<String> = serde_json::from_value(msg.bcc_recipients.clone()).unwrap_or_default();
 
+    let (internal_targets, has_external) =
+        resolve_internal_recipients(pool, &to, &cc, &bcc).await?;
+
     let outcome = if let Some(err_msg) = attachment_error {
         SmtpDeliveryOutcome::Failed {
             code: None,
@@ -625,7 +724,7 @@ pub async fn deliver_queued_message(
     } else {
         match smtp_cfg {
             Some(cfg) => {
-                submit_rfc5322_via_smtp(
+                let smtp_res = submit_rfc5322_via_smtp(
                     cfg,
                     &OutgoingMimeMessage {
                         message_id_header: &msg.message_id_header,
@@ -640,7 +739,29 @@ pub async fn deliver_queued_message(
                         attachments: &out_atts,
                     },
                 )
-                .await
+                .await;
+                if matches!(smtp_res, SmtpDeliveryOutcome::Sent { .. })
+                    && !internal_targets.is_empty()
+                {
+                    deliver_to_internal_mailboxes(
+                        pool,
+                        &msg,
+                        &to,
+                        &cc,
+                        &att_rows,
+                        &internal_targets,
+                    )
+                    .await?;
+                }
+                smtp_res
+            }
+            None if !has_external && !internal_targets.is_empty() => {
+                deliver_to_internal_mailboxes(pool, &msg, &to, &cc, &att_rows, &internal_targets)
+                    .await?;
+                SmtpDeliveryOutcome::Sent {
+                    code: 250,
+                    response: "250 2.0.0 Delivered internally to Simca Mail Inbox".to_string(),
+                }
             }
             None => SmtpDeliveryOutcome::Failed {
                 code: None,
@@ -697,7 +818,7 @@ pub async fn deliver_queued_message(
         WHERE id = $1
         RETURNING id, organization_id, mailbox_id, folder_id, message_id_header, in_reply_to, thread_id,
                   direction, sender_address, sender_name, to_recipients, cc_recipients, bcc_recipients,
-                  subject, body_html, body_text, is_read, is_starred, is_important,
+                  subject, body_html, body_text, is_read, is_starred, is_important, is_pinned,
                   delivery_status, smtp_code, smtp_response, retry_count, next_retry_at,
                   sent_at, received_at, created_at, updated_at
         "#,
@@ -727,6 +848,163 @@ pub async fn deliver_queued_message(
     .map_err(AppError::internal)?;
 
     Ok(updated)
+}
+
+#[derive(Debug, Clone)]
+struct InternalMailboxTarget {
+    mailbox_id: Uuid,
+    organization_id: Uuid,
+}
+
+async fn resolve_internal_recipients(
+    pool: &PgPool,
+    to: &[String],
+    cc: &[String],
+    bcc: &[String],
+) -> MailResult<(Vec<InternalMailboxTarget>, bool)> {
+    let mut unique_addrs = Vec::new();
+    for addr in to.iter().chain(cc.iter()).chain(bcc.iter()) {
+        let norm = addr.trim().to_ascii_lowercase();
+        if !norm.is_empty() && !unique_addrs.contains(&norm) {
+            unique_addrs.push(norm);
+        }
+    }
+
+    let mut targets: Vec<InternalMailboxTarget> = Vec::new();
+    let mut has_external = false;
+
+    for addr in unique_addrs {
+        let direct: Option<(Uuid, Uuid)> = sqlx::query_as(
+            r#"
+            SELECT m.id, m.organization_id
+            FROM mailboxes m
+            JOIN domains d ON d.id = m.domain_id
+            WHERE LOWER(m.email_address) = $1
+              AND m.status = 'active'
+              AND m.deleted_at IS NULL
+              AND d.ownership_verified_at IS NOT NULL
+              AND d.deleted_at IS NULL
+            "#,
+        )
+        .bind(&addr)
+        .fetch_optional(pool)
+        .await
+        .map_err(AppError::internal)?;
+
+        let resolved = if let Some(hit) = direct {
+            Some(hit)
+        } else {
+            sqlx::query_as(
+                r#"
+                SELECT m.id, m.organization_id
+                FROM mailbox_aliases a
+                JOIN mailboxes m ON m.id = a.target_mailbox_id
+                JOIN domains d ON d.id = m.domain_id
+                WHERE LOWER(a.alias_address) = $1
+                  AND a.status = 'active'
+                  AND m.status = 'active'
+                  AND m.deleted_at IS NULL
+                  AND d.ownership_verified_at IS NOT NULL
+                  AND d.deleted_at IS NULL
+                "#,
+            )
+            .bind(&addr)
+            .fetch_optional(pool)
+            .await
+            .map_err(AppError::internal)?
+        };
+
+        if let Some((mailbox_id, organization_id)) = resolved {
+            if !targets.iter().any(|t| t.mailbox_id == mailbox_id) {
+                targets.push(InternalMailboxTarget {
+                    mailbox_id,
+                    organization_id,
+                });
+            }
+        } else {
+            has_external = true;
+        }
+    }
+
+    Ok((targets, has_external))
+}
+
+async fn deliver_to_internal_mailboxes(
+    pool: &PgPool,
+    msg: &EmailMessageRow,
+    to: &[String],
+    cc: &[String],
+    att_rows: &[EmailAttachmentRow],
+    targets: &[InternalMailboxTarget],
+) -> MailResult<()> {
+    for target in targets {
+        let inbox_id =
+            folder_id_by_slug(pool, target.organization_id, target.mailbox_id, "inbox").await?;
+
+        let inserted: Option<Uuid> = sqlx::query_scalar(
+            r#"
+            INSERT INTO email_messages (
+                organization_id, mailbox_id, folder_id, message_id_header, in_reply_to,
+                direction, sender_address, sender_name, to_recipients, cc_recipients,
+                subject, body_html, body_text, is_read, delivery_status, received_at
+            )
+            VALUES ($1, $2, $3, $4, $5, 'inbound', $6, $7, $8, $9, $10, $11, $12, FALSE, 'delivered', now())
+            ON CONFLICT (mailbox_id, message_id_header) DO NOTHING
+            RETURNING id
+            "#,
+        )
+        .bind(target.organization_id)
+        .bind(target.mailbox_id)
+        .bind(inbox_id)
+        .bind(&msg.message_id_header)
+        .bind(&msg.in_reply_to)
+        .bind(&msg.sender_address)
+        .bind(&msg.sender_name)
+        .bind(serde_json::json!(to))
+        .bind(serde_json::json!(cc))
+        .bind(&msg.subject)
+        .bind(&msg.body_html)
+        .bind(&msg.body_text)
+        .fetch_optional(pool)
+        .await
+        .map_err(AppError::internal)?;
+
+        if let Some(inbound_msg_id) = inserted {
+            for att in att_rows {
+                sqlx::query(
+                    r#"
+                    INSERT INTO email_attachments (
+                        organization_id, mailbox_id, message_id, filename, content_type,
+                        size_bytes, storage_key, sha256_hex
+                    )
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                    "#,
+                )
+                .bind(target.organization_id)
+                .bind(target.mailbox_id)
+                .bind(inbound_msg_id)
+                .bind(&att.filename)
+                .bind(&att.content_type)
+                .bind(att.size_bytes)
+                .bind(&att.storage_key)
+                .bind(&att.sha256_hex)
+                .execute(pool)
+                .await
+                .map_err(AppError::internal)?;
+            }
+
+            sqlx::query(
+                "INSERT INTO email_delivery_logs (organization_id, mailbox_id, message_id, direction, status, detail) VALUES ($1, $2, $3, 'inbound', 'received', 'Delivered internally to Simca Mail Inbox')",
+            )
+            .bind(target.organization_id)
+            .bind(target.mailbox_id)
+            .bind(inbound_msg_id)
+            .execute(pool)
+            .await
+            .map_err(AppError::internal)?;
+        }
+    }
+    Ok(())
 }
 
 pub struct InboundMessageInput {
@@ -776,7 +1054,7 @@ pub async fn ingest_inbound_message(
         ON CONFLICT (mailbox_id, message_id_header) DO NOTHING
         RETURNING id, organization_id, mailbox_id, folder_id, message_id_header, in_reply_to, thread_id,
                   direction, sender_address, sender_name, to_recipients, cc_recipients, bcc_recipients,
-                  subject, body_html, body_text, is_read, is_starred, is_important,
+                  subject, body_html, body_text, is_read, is_starred, is_important, is_pinned,
                   delivery_status, smtp_code, smtp_response, retry_count, next_retry_at,
                   sent_at, received_at, created_at, updated_at
         "#,
@@ -819,6 +1097,7 @@ pub async fn update_message_flags(
     is_read: Option<bool>,
     is_starred: Option<bool>,
     is_important: Option<bool>,
+    is_pinned: Option<bool>,
     move_to_folder: Option<&str>,
 ) -> MailResult<EmailMessageRow> {
     let target_folder_id = if let Some(slug) = move_to_folder {
@@ -833,12 +1112,13 @@ pub async fn update_message_flags(
         SET is_read = COALESCE($4, is_read),
             is_starred = COALESCE($5, is_starred),
             is_important = COALESCE($6, is_important),
-            folder_id = COALESCE($7, folder_id),
+            is_pinned = COALESCE($7, is_pinned),
+            folder_id = COALESCE($8, folder_id),
             updated_at = now()
         WHERE id = $1 AND organization_id = $2 AND mailbox_id = $3 AND deleted_at IS NULL
         RETURNING id, organization_id, mailbox_id, folder_id, message_id_header, in_reply_to, thread_id,
                   direction, sender_address, sender_name, to_recipients, cc_recipients, bcc_recipients,
-                  subject, body_html, body_text, is_read, is_starred, is_important,
+                  subject, body_html, body_text, is_read, is_starred, is_important, is_pinned, is_pinned,
                   delivery_status, smtp_code, smtp_response, retry_count, next_retry_at,
                   sent_at, received_at, created_at, updated_at
         "#,
@@ -849,11 +1129,167 @@ pub async fn update_message_flags(
     .bind(is_read)
     .bind(is_starred)
     .bind(is_important)
+    .bind(is_pinned)
     .bind(target_folder_id)
     .fetch_optional(pool)
     .await
     .map_err(AppError::internal)?
     .ok_or(AppError::NotFound)
+}
+
+pub async fn bulk_update_messages(
+    pool: &PgPool,
+    organization_id: Uuid,
+    mailbox_id: Uuid,
+    message_ids: &[Uuid],
+    is_read: Option<bool>,
+    is_starred: Option<bool>,
+    is_important: Option<bool>,
+    is_pinned: Option<bool>,
+    move_to_folder: Option<&str>,
+) -> MailResult<u64> {
+    if message_ids.is_empty() {
+        return Ok(0);
+    }
+    let target_folder_id = match move_to_folder {
+        Some(slug) => Some(folder_id_by_slug(pool, organization_id, mailbox_id, slug).await?),
+        None => None,
+    };
+
+    let res = sqlx::query(
+        r#"
+        UPDATE email_messages
+        SET is_read = COALESCE($4, is_read),
+            is_starred = COALESCE($5, is_starred),
+            is_important = COALESCE($6, is_important),
+            is_pinned = COALESCE($7, is_pinned),
+            folder_id = COALESCE($8, folder_id),
+            updated_at = now()
+        WHERE id = ANY($1)
+          AND organization_id = $2
+          AND mailbox_id = $3
+          AND deleted_at IS NULL
+        "#,
+    )
+    .bind(message_ids)
+    .bind(organization_id)
+    .bind(mailbox_id)
+    .bind(is_read)
+    .bind(is_starred)
+    .bind(is_important)
+    .bind(is_pinned)
+    .bind(target_folder_id)
+    .execute(pool)
+    .await
+    .map_err(AppError::internal)?;
+
+    Ok(res.rows_affected())
+}
+
+#[derive(Debug, Serialize, FromRow)]
+pub struct MailTagRow {
+    pub id: Uuid,
+    pub organization_id: Uuid,
+    pub mailbox_id: Uuid,
+    pub name: String,
+    pub color: String,
+}
+
+pub async fn create_custom_folder(
+    pool: &PgPool,
+    organization_id: Uuid,
+    mailbox_id: Uuid,
+    name: &str,
+) -> MailResult<MailFolderRow> {
+    let clean = name.trim();
+    if clean.is_empty() || clean.len() > 48 {
+        return Err(AppError::Validation(
+            "Folder name must be between 1 and 48 characters.".to_string(),
+        ));
+    }
+    let slug: String = clean
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let row = sqlx::query_as::<_, MailFolderRow>(
+        r#"
+        INSERT INTO mail_folders (organization_id, mailbox_id, name, slug, folder_type)
+        VALUES ($1, $2, $3, $4, 'custom')
+        RETURNING id, organization_id, mailbox_id, name, slug, folder_type, 0::bigint AS unread_count
+        "#,
+    )
+    .bind(organization_id)
+    .bind(mailbox_id)
+    .bind(clean)
+    .bind(slug.trim_matches('-'))
+    .fetch_one(pool)
+    .await
+    .map_err(|e| match &e {
+        sqlx::Error::Database(db) if db.is_unique_violation() => {
+            AppError::Conflict("A folder with this name already exists.".to_string())
+        }
+        _ => AppError::internal(e),
+    })?;
+    Ok(row)
+}
+
+pub async fn list_tags(
+    pool: &PgPool,
+    organization_id: Uuid,
+    mailbox_id: Uuid,
+) -> MailResult<Vec<MailTagRow>> {
+    sqlx::query_as::<_, MailTagRow>(
+        r#"
+        SELECT id, organization_id, mailbox_id, name, color
+        FROM mail_tags
+        WHERE organization_id = $1 AND mailbox_id = $2
+        ORDER BY created_at ASC
+        "#,
+    )
+    .bind(organization_id)
+    .bind(mailbox_id)
+    .fetch_all(pool)
+    .await
+    .map_err(AppError::internal)
+}
+
+pub async fn create_tag(
+    pool: &PgPool,
+    organization_id: Uuid,
+    mailbox_id: Uuid,
+    name: &str,
+    color: Option<&str>,
+) -> MailResult<MailTagRow> {
+    let clean = name.trim();
+    if clean.is_empty() || clean.len() > 32 {
+        return Err(AppError::Validation(
+            "Tag name must be between 1 and 32 characters.".to_string(),
+        ));
+    }
+    let hex_color = color
+        .map(str::trim)
+        .filter(|c| c.starts_with('#') && c.len() == 7)
+        .unwrap_or("#2563eb");
+    sqlx::query_as::<_, MailTagRow>(
+        r#"
+        INSERT INTO mail_tags (organization_id, mailbox_id, name, color)
+        VALUES ($1, $2, $3, $4)
+        RETURNING id, organization_id, mailbox_id, name, color
+        "#,
+    )
+    .bind(organization_id)
+    .bind(mailbox_id)
+    .bind(clean)
+    .bind(hex_color)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| match &e {
+        sqlx::Error::Database(db) if db.is_unique_violation() => {
+            AppError::Conflict("A tag with this name already exists.".to_string())
+        }
+        _ => AppError::internal(e),
+    })
 }
 
 pub async fn save_attachment(
@@ -1054,7 +1490,7 @@ pub async fn claim_due_outbound_messages(
         RETURNING m.id, m.organization_id, m.mailbox_id, m.folder_id, m.message_id_header,
                   m.in_reply_to, m.thread_id, m.direction, m.sender_address, m.sender_name,
                   m.to_recipients, m.cc_recipients, m.bcc_recipients, m.subject,
-                  m.body_html, m.body_text, m.is_read, m.is_starred, m.is_important,
+                  m.body_html, m.body_text, m.is_read, m.is_starred, m.is_important, m.is_pinned,
                   m.delivery_status, m.smtp_code, m.smtp_response, m.retry_count,
                   m.next_retry_at, m.sent_at, m.received_at, m.created_at, m.updated_at
         "#,
