@@ -120,11 +120,22 @@ async fn main() {
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&v| v > 0)
-        .unwrap_or(15);
+        .unwrap_or(5);
+
+    let mut listener = sqlx::postgres::PgListener::connect_with(&pool)
+        .await
+        .ok();
+    if let Some(ref mut l) = listener {
+        if let Err(err) = l.listen("simca_mail_outbox").await {
+            warn!(error = ?err, "failed to LISTEN on simca_mail_outbox; falling back to polling");
+            listener = None;
+        }
+    }
 
     info!(
         poll_interval_secs,
         smtp_configured = smtp_cfg.is_some(),
+        instant_notify = listener.is_some(),
         "simca-worker initialized and ready"
     );
 
@@ -145,11 +156,21 @@ async fn main() {
             }
         }
 
-        tokio::select! {
-            _ = &mut shutdown => {
-                break;
+        if let Some(ref mut l) = listener {
+            tokio::select! {
+                _ = &mut shutdown => {
+                    break;
+                }
+                _ = l.recv() => {}
+                _ = tokio::time::sleep(Duration::from_secs(poll_interval_secs)) => {}
             }
-            _ = tokio::time::sleep(Duration::from_secs(poll_interval_secs)) => {}
+        } else {
+            tokio::select! {
+                _ = &mut shutdown => {
+                    break;
+                }
+                _ = tokio::time::sleep(Duration::from_secs(poll_interval_secs)) => {}
+            }
         }
     }
 

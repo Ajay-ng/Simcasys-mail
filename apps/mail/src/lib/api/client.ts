@@ -330,11 +330,16 @@ export const mailApi = {
     body_text?: string;
     attachment_ids?: string[];
     in_reply_to?: string;
+    idempotency_key?: string;
   }) =>
     apiRequest<EmailMessageSummary>("/mail/send", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  getSubmissionStatus: (mailboxId: string, idempotencyKey: string) =>
+    apiRequest<EmailMessageSummary>(
+      `/mail/submissions/${encodeURIComponent(idempotencyKey)}?mailbox_id=${encodeURIComponent(mailboxId)}`,
+    ),
   updateMessage: (
     messageId: string,
     payload: {

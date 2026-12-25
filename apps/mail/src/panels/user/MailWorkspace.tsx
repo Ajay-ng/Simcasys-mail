@@ -25,6 +25,7 @@ import {
   Link2,
   List,
   ListOrdered,
+  Loader2,
   LogOut,
   Mail,
   MailOpen,
@@ -175,6 +176,12 @@ export function MailWorkspace() {
   const [fontSize, setFontSize] = useState("3");
   const [attachments, setAttachments] = useState<EmailAttachmentRow[]>([]);
   const [sending, setSending] = useState(false);
+  const [composeIdempotencyKey, setComposeIdempotencyKey] = useState<string>(() =>
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `${Date.now()}-0000-4000-8000-000000000000`,
+  );
+  const sendingRef = useRef(false);
   const [foldersData, setFoldersData] = useState<MailFolderItem[]>([]);
   const [tagsData, setTagsData] = useState<MailTagItem[]>([]);
   const [newFolderOpen, setNewFolderOpen] = useState(false);
@@ -268,18 +275,27 @@ export function MailWorkspace() {
     }
   }
 
-  function handleDiscard() {
+  function resetComposeState() {
     setToInput("");
     setCcInput("");
     setBccInput("");
     setSubjectInput("");
+    setInReplyTo(undefined);
     setAttachments([]);
     if (editorRef.current) editorRef.current.innerHTML = "";
     setComposeOpen(false);
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      setComposeIdempotencyKey(crypto.randomUUID());
+    }
+  }
+
+  function handleDiscard() {
+    resetComposeState();
     toast.info("Draft discarded.");
   }
 
   async function handleSend() {
+    if (sendingRef.current) return;
     if (!primaryMailbox) {
       toast.warning("Mailbox required.", "Provision a mailbox in Organization Admin before sending emails.");
       return;
@@ -291,7 +307,15 @@ export function MailWorkspace() {
       toast.warning("Required information is missing.", "Please enter at least one recipient in the To field.");
       return;
     }
+    const invalidAddr = [...to, ...cc, ...bcc].find(
+      (addr) => !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(addr),
+    );
+    if (invalidAddr) {
+      toast.warning("Invalid recipient.", `Check email address: ${invalidAddr}`);
+      return;
+    }
 
+    sendingRef.current = true;
     setSending(true);
     try {
       const res = await mailApi.sendMessage({
@@ -304,27 +328,52 @@ export function MailWorkspace() {
         body_text: editorRef.current?.innerText ?? "",
         attachment_ids: attachments.map((a) => a.id),
         in_reply_to: inReplyTo,
+        idempotency_key: composeIdempotencyKey,
       });
-      if (res.delivery_status === "sent" || res.delivery_status === "delivered") {
-        toast.success("Email sent successfully.", `Delivered to ${to.join(", ")}.`);
-        setToInput("");
-        setCcInput("");
-        setBccInput("");
-        setSubjectInput("");
-        setInReplyTo(undefined);
-        setAttachments([]);
-        if (editorRef.current) editorRef.current.innerHTML = "";
-        setComposeOpen(false);
+      if (
+        res.delivery_status === "queued" ||
+        res.delivery_status === "sending" ||
+        res.delivery_status === "sent" ||
+        res.delivery_status === "delivered"
+      ) {
+        toast.success("Email queued successfully.", `Delivering to ${to.join(", ")}.`);
+        resetComposeState();
+        void loadFoldersAndTags();
         void loadFolderMessages();
       } else {
         toast.error(
-          res.delivery_status === "bounced" ? "Email bounced." : "Email sending failed.",
-          res.smtp_response || "Check your SMTP/Postfix configuration.",
+          "Unable to send email",
+          res.smtp_response || "Your message could not be queued.",
         );
       }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Email sending failed.");
+      const isUncertainNetwork =
+        (err instanceof ApiClientError && err.status === 408) ||
+        (err instanceof TypeError && err.message.toLowerCase().includes("fetch"));
+      if (isUncertainNetwork) {
+        toast.info("Checking email submission status");
+        try {
+          const confirmed = await mailApi.getSubmissionStatus(
+            primaryMailbox.id,
+            composeIdempotencyKey,
+          );
+          if (confirmed && confirmed.id) {
+            toast.success("Email queued successfully.", `Delivering to ${to.join(", ")}.`);
+            resetComposeState();
+            void loadFoldersAndTags();
+            void loadFolderMessages();
+            return;
+          }
+        } catch {
+          // Not yet confirmed in queue; preserve compose content so user can safely retry
+        }
+      }
+      toast.error(
+        "Unable to send email",
+        err instanceof Error ? err.message : "Please check your connection and retry.",
+      );
     } finally {
+      sendingRef.current = false;
       setSending(false);
     }
   }
@@ -987,11 +1036,21 @@ export function MailWorkspace() {
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
+                    disabled={sending}
                     onClick={handleSend}
-                    className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-blue-700"
+                    className="inline-flex min-w-[104px] items-center justify-center gap-1.5 rounded-md bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-70"
                   >
-                    <Send className="h-3.5 w-3.5" aria-hidden="true" />
-                    Send
+                    {sending ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                        <span>Sending...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Send</span>
+                      </>
+                    )}
                   </button>
                   <button
                     type="button"

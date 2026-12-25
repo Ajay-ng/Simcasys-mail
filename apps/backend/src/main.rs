@@ -417,6 +417,10 @@ async fn main() {
         )
         .route("/mail/drafts", post(routes::mail::save_draft))
         .route("/mail/send", post(routes::mail::send_message))
+        .route(
+            "/mail/submissions/{idempotency_key}",
+            get(routes::mail::get_submission_status),
+        )
         .route("/mail/attachments", post(routes::mail::upload_attachment))
         .route(
             "/mail/attachments/{attachment_id}",

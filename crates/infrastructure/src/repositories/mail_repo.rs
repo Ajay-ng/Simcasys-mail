@@ -437,6 +437,7 @@ pub struct ComposeInput {
     pub body_text: String,
     pub attachment_ids: Vec<Uuid>,
     pub in_reply_to: Option<String>,
+    pub idempotency_key: Option<Uuid>,
 }
 
 fn validate_recipient_list(list: &[String]) -> MailResult<Vec<String>> {
@@ -522,14 +523,15 @@ pub async fn save_draft(
     Ok(row)
 }
 
-pub async fn queue_and_send_message(
+/// Atomically validates, persists, and queues an outbound email inside a PostgreSQL transaction.
+/// Guarantees idempotency via `idempotency_key` and notifies `simca-worker` via `pg_notify`.
+pub async fn queue_outbound_message(
     pool: &PgPool,
     organization_id: Uuid,
     mailbox_id: Uuid,
     sender_address: &str,
     sender_name: &str,
     input: ComposeInput,
-    smtp_cfg: Option<&SmtpConfig>,
 ) -> MailResult<EmailMessageRow> {
     let to = validate_recipient_list(&input.to)?;
     let cc = validate_recipient_list(&input.cc)?;
@@ -564,8 +566,60 @@ pub async fn queue_and_send_message(
         ));
     }
 
-    let outbox_id = folder_id_by_slug(pool, organization_id, mailbox_id, "outbox").await?;
     let sent_id = folder_id_by_slug(pool, organization_id, mailbox_id, "sent").await?;
+    let mut tx = pool.begin().await.map_err(AppError::internal)?;
+
+    if let Some(idem_key) = input.idempotency_key {
+        let existing = sqlx::query_as::<_, EmailMessageRow>(
+            r#"
+            SELECT id, organization_id, mailbox_id, folder_id, message_id_header, in_reply_to, thread_id,
+                   direction, sender_address, sender_name, to_recipients, cc_recipients, bcc_recipients,
+                   subject, body_html, body_text, is_read, is_starred, is_important, is_pinned,
+                   delivery_status, smtp_code, smtp_response, retry_count, next_retry_at,
+                   sent_at, received_at, created_at, updated_at
+            FROM email_messages
+            WHERE organization_id = $1
+              AND mailbox_id = $2
+              AND idempotency_key = $3
+              AND deleted_at IS NULL
+            LIMIT 1
+            "#,
+        )
+        .bind(organization_id)
+        .bind(mailbox_id)
+        .bind(idem_key)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(AppError::internal)?;
+
+        if let Some(row) = existing {
+            tx.commit().await.map_err(AppError::internal)?;
+            return Ok(row);
+        }
+    }
+
+    if !input.attachment_ids.is_empty() {
+        let valid_count: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*)
+            FROM email_attachments
+            WHERE organization_id = $1 AND mailbox_id = $2 AND id = ANY($3)
+            "#,
+        )
+        .bind(organization_id)
+        .bind(mailbox_id)
+        .bind(&input.attachment_ids)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(AppError::internal)?;
+
+        if valid_count != input.attachment_ids.len() as i64 {
+            return Err(AppError::Validation(
+                "One or more attachments are missing or still uploading.".to_string(),
+            ));
+        }
+    }
+
     let msg_id_header = format!("<{}@{domain_part}>", Uuid::new_v4());
 
     let queued = sqlx::query_as::<_, EmailMessageRow>(
@@ -573,9 +627,9 @@ pub async fn queue_and_send_message(
         INSERT INTO email_messages (
             organization_id, mailbox_id, folder_id, message_id_header, in_reply_to,
             direction, sender_address, sender_name, to_recipients, cc_recipients, bcc_recipients,
-            subject, body_html, body_text, is_read, delivery_status
+            subject, body_html, body_text, is_read, delivery_status, idempotency_key
         )
-        VALUES ($1, $2, $3, $4, $5, 'outbound', $6, $7, $8, $9, $10, $11, $12, $13, TRUE, 'queued')
+        VALUES ($1, $2, $3, $4, $5, 'outbound', $6, $7, $8, $9, $10, $11, $12, $13, TRUE, 'queued', $14)
         RETURNING id, organization_id, mailbox_id, folder_id, message_id_header, in_reply_to, thread_id,
                   direction, sender_address, sender_name, to_recipients, cc_recipients, bcc_recipients,
                   subject, body_html, body_text, is_read, is_starred, is_important, is_pinned,
@@ -585,7 +639,7 @@ pub async fn queue_and_send_message(
     )
     .bind(organization_id)
     .bind(mailbox_id)
-    .bind(outbox_id)
+    .bind(sent_id)
     .bind(&msg_id_header)
     .bind(&input.in_reply_to)
     .bind(sender_address)
@@ -596,7 +650,8 @@ pub async fn queue_and_send_message(
     .bind(input.subject.trim())
     .bind(&input.body_html)
     .bind(&input.body_text)
-    .fetch_one(pool)
+    .bind(input.idempotency_key)
+    .fetch_one(&mut *tx)
     .await
     .map_err(AppError::internal)?;
 
@@ -612,21 +667,78 @@ pub async fn queue_and_send_message(
         .bind(organization_id)
         .bind(mailbox_id)
         .bind(&input.attachment_ids)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .map_err(AppError::internal)?;
     }
 
     sqlx::query(
-        "INSERT INTO email_delivery_logs (organization_id, mailbox_id, message_id, direction, status, detail) VALUES ($1, $2, $3, 'outbound', 'queued', 'Message queued for SMTP submission')",
+        "INSERT INTO email_delivery_logs (organization_id, mailbox_id, message_id, direction, status, detail) VALUES ($1, $2, $3, 'outbound', 'queued', 'Message queued for background SMTP delivery')",
     )
     .bind(organization_id)
     .bind(mailbox_id)
     .bind(queued.id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(AppError::internal)?;
 
+    let _ = sqlx::query("SELECT pg_notify('simca_mail_outbox', $1)")
+        .bind(queued.id.to_string())
+        .execute(&mut *tx)
+        .await;
+
+    tx.commit().await.map_err(AppError::internal)?;
+    Ok(queued)
+}
+
+pub async fn get_submission_by_idempotency_key(
+    pool: &PgPool,
+    organization_id: Uuid,
+    mailbox_id: Uuid,
+    idempotency_key: Uuid,
+) -> MailResult<Option<EmailMessageRow>> {
+    sqlx::query_as::<_, EmailMessageRow>(
+        r#"
+        SELECT id, organization_id, mailbox_id, folder_id, message_id_header, in_reply_to, thread_id,
+               direction, sender_address, sender_name, to_recipients, cc_recipients, bcc_recipients,
+               subject, body_html, body_text, is_read, is_starred, is_important, is_pinned,
+               delivery_status, smtp_code, smtp_response, retry_count, next_retry_at,
+               sent_at, received_at, created_at, updated_at
+        FROM email_messages
+        WHERE organization_id = $1
+          AND mailbox_id = $2
+          AND idempotency_key = $3
+          AND deleted_at IS NULL
+        LIMIT 1
+        "#,
+    )
+    .bind(organization_id)
+    .bind(mailbox_id)
+    .bind(idempotency_key)
+    .fetch_optional(pool)
+    .await
+    .map_err(AppError::internal)
+}
+
+pub async fn queue_and_send_message(
+    pool: &PgPool,
+    organization_id: Uuid,
+    mailbox_id: Uuid,
+    sender_address: &str,
+    sender_name: &str,
+    input: ComposeInput,
+    smtp_cfg: Option<&SmtpConfig>,
+) -> MailResult<EmailMessageRow> {
+    let sent_id = folder_id_by_slug(pool, organization_id, mailbox_id, "sent").await?;
+    let queued = queue_outbound_message(
+        pool,
+        organization_id,
+        mailbox_id,
+        sender_address,
+        sender_name,
+        input,
+    )
+    .await?;
     deliver_queued_message(pool, queued, sent_id, smtp_cfg).await
 }
 

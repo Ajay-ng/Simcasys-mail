@@ -6,7 +6,7 @@ use axum::{
 };
 use serde::Deserialize;
 use simca_domain::AppError;
-use simca_infrastructure::{repositories::mail_repo, smtp::SmtpConfig};
+use simca_infrastructure::repositories::mail_repo;
 use uuid::Uuid;
 
 use crate::{error::ApiError, extractors::AuthenticatedSession, state::AppState};
@@ -37,6 +37,7 @@ pub struct ComposePayload {
     pub body_text: Option<String>,
     pub attachment_ids: Option<Vec<Uuid>>,
     pub in_reply_to: Option<String>,
+    pub idempotency_key: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -305,6 +306,7 @@ pub async fn save_draft(
             body_text: payload.body_text.unwrap_or_default(),
             attachment_ids: payload.attachment_ids.unwrap_or_default(),
             in_reply_to: payload.in_reply_to,
+            idempotency_key: None,
         },
     )
     .await?;
@@ -316,14 +318,13 @@ pub async fn send_message(
     State(state): State<AppState>,
     session: AuthenticatedSession,
     Json(payload): Json<ComposePayload>,
-) -> Result<Json<mail_repo::EmailMessageRow>, ApiError> {
+) -> Result<(StatusCode, Json<mail_repo::EmailMessageRow>), ApiError> {
     let org_id = session.active_organization_id.ok_or(AppError::Forbidden)?;
     let (_, sender_addr, sender_name) =
-        mail_repo::verify_user_mailbox(&state.db, org_id, session.user.user_id, payload.mailbox_id)
+        verify_user_mailbox_cached(&state, org_id, session.user.user_id, payload.mailbox_id)
             .await?;
-    let smtp_cfg = SmtpConfig::from_env();
 
-    let row = mail_repo::queue_and_send_message(
+    let row = mail_repo::queue_outbound_message(
         &state.db,
         org_id,
         payload.mailbox_id,
@@ -338,11 +339,31 @@ pub async fn send_message(
             body_text: payload.body_text.unwrap_or_default(),
             attachment_ids: payload.attachment_ids.unwrap_or_default(),
             in_reply_to: payload.in_reply_to,
+            idempotency_key: payload.idempotency_key,
         },
-        smtp_cfg.as_ref(),
     )
     .await?;
 
+    invalidate_folders_cache(&state, org_id, payload.mailbox_id).await;
+    Ok((StatusCode::ACCEPTED, Json(row)))
+}
+
+pub async fn get_submission_status(
+    State(state): State<AppState>,
+    session: AuthenticatedSession,
+    Path(idempotency_key): Path<Uuid>,
+    Query(q): Query<MailboxQuery>,
+) -> Result<Json<mail_repo::EmailMessageRow>, ApiError> {
+    let org_id = session.active_organization_id.ok_or(AppError::Forbidden)?;
+    verify_user_mailbox_cached(&state, org_id, session.user.user_id, q.mailbox_id).await?;
+    let row = mail_repo::get_submission_by_idempotency_key(
+        &state.db,
+        org_id,
+        q.mailbox_id,
+        idempotency_key,
+    )
+    .await?
+    .ok_or(AppError::NotFound)?;
     Ok(Json(row))
 }
 

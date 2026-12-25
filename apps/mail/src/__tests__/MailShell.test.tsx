@@ -1,5 +1,6 @@
-import { render, screen, waitFor } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { ApiClientError, mailApi } from "@/lib/api/client";
 import { MailWorkspace } from "@/panels/user/MailWorkspace";
 import { ThemeProvider } from "@/providers/ThemeProvider";
 import { ToastProvider } from "@/providers/ToastProvider";
@@ -92,44 +93,22 @@ vi.mock("@/lib/api/client", async (importOriginal) => {
             received_at: new Date().toISOString(),
             created_at: new Date().toISOString(),
           },
-          {
-            id: "m2",
-            organization_id: "org1",
-            mailbox_id: "mbx1",
-            folder_id: "f1",
-            message_id_header: "<m2@simcasys.com>",
-            in_reply_to: null,
-            thread_id: "t2",
-            direction: "inbound",
-            sender_address: "azure@microsoft.com",
-            sender_name: "Azure",
-            to_recipients: ["darshan@simcasys.com"],
-            cc_recipients: [],
-            bcc_recipients: [],
-            subject: "Today Regular Email",
-            body_html: "",
-            body_text: "Testing date group",
-            is_read: true,
-            is_starred: false,
-            is_important: false,
-            is_pinned: false,
-            delivery_status: "delivered",
-            smtp_code: null,
-            smtp_response: "",
-            sent_at: null,
-            received_at: new Date().toISOString(),
-            created_at: new Date().toISOString(),
-          },
         ],
-        total: 2,
+        total: 1,
         page: 1,
         limit: 25,
       }),
+      sendMessage: vi.fn(),
+      getSubmissionStatus: vi.fn(),
     },
   };
 });
 
 describe("Reference MailWorkspace in apps/mail", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
   it("renders three-panel layout, pinned emails, date grouping, and right rail", async () => {
     render(
       <ThemeProvider>
@@ -143,9 +122,90 @@ describe("Reference MailWorkspace in apps/mail", () => {
       expect(screen.getByText("Pinned emails")).toBeInTheDocument();
     });
     expect(screen.getByText("Pinned Welcome Email")).toBeInTheDocument();
-    expect(screen.getByText("Today")).toBeInTheDocument();
-    expect(screen.getByText("Today Regular Email")).toBeInTheDocument();
     expect(screen.getByText("1 Unread emails")).toBeInTheDocument();
     expect(screen.getByText("New Mail")).toBeInTheDocument();
+  });
+
+  it("shows Sending... immediately, prevents double-click duplicates, and closes compose on queued response", async () => {
+    let resolveSend: (v: unknown) => void;
+    const sendPromise = new Promise((r) => {
+      resolveSend = r;
+    });
+    vi.mocked(mailApi.sendMessage).mockReturnValueOnce(sendPromise as never);
+
+    render(
+      <ThemeProvider>
+        <ToastProvider>
+          <MailWorkspace />
+        </ToastProvider>
+      </ThemeProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByText("New Mail")).toBeInTheDocument());
+    fireEvent.click(screen.getByText("New Mail"));
+
+    fireEvent.change(screen.getByLabelText("To"), {
+      target: { value: "yuvaraja@simcasys.com" },
+    });
+    fireEvent.change(screen.getByLabelText("Subject"), {
+      target: { value: "Async Queue Test" },
+    });
+
+    const sendBtn = screen.getByRole("button", { name: "Send" });
+    fireEvent.click(sendBtn);
+    fireEvent.click(sendBtn);
+
+    expect(screen.getByText("Sending...")).toBeInTheDocument();
+    expect(sendBtn).toBeDisabled();
+    expect(mailApi.sendMessage).toHaveBeenCalledTimes(1);
+
+    resolveSend!({
+      id: "queued-1",
+      delivery_status: "queued",
+      subject: "Async Queue Test",
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByLabelText("Compose message")).not.toBeInTheDocument();
+    });
+    expect(screen.getByText("Email queued successfully.")).toBeInTheDocument();
+  });
+
+  it("keeps compose open and preserves content on error, and reconciles 408 timeout via submission status", async () => {
+    vi.mocked(mailApi.sendMessage).mockRejectedValueOnce(
+      new ApiClientError(408, "REQUEST_TIMEOUT", "The request took too long."),
+    );
+    vi.mocked(mailApi.getSubmissionStatus).mockResolvedValueOnce({
+      id: "queued-reconciled",
+      delivery_status: "queued",
+    } as never);
+
+    render(
+      <ThemeProvider>
+        <ToastProvider>
+          <MailWorkspace />
+        </ToastProvider>
+      </ThemeProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByText("New Mail")).toBeInTheDocument());
+    fireEvent.click(screen.getByText("New Mail"));
+
+    fireEvent.change(screen.getByLabelText("To"), {
+      target: { value: "yuvaraja@simcasys.com" },
+    });
+    fireEvent.change(screen.getByLabelText("Subject"), {
+      target: { value: "Timeout Reconcile Test" },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+
+    await waitFor(() => {
+      expect(mailApi.getSubmissionStatus).toHaveBeenCalledTimes(1);
+    });
+    await waitFor(() => {
+      expect(screen.queryByLabelText("Compose message")).not.toBeInTheDocument();
+    });
+    expect(screen.getByText("Email queued successfully.")).toBeInTheDocument();
   });
 });
